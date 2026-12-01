@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * Важно: Janino НЕ поддерживает switch-expression, поэтому используем if/else.
  */
 public class JavaRuleGenerator {
-    public static final String GENERATOR_VERSION = "12-is-null-missing";
+    public static final String GENERATOR_VERSION = "13-date-field-attribute";
     private static final Pattern INTERVAL_PART = Pattern.compile(
             "\\G\\s*([+-]?\\d+)\\s+(years?|months?|weeks?|days?)\\b", Pattern.CASE_INSENSITIVE);
 
@@ -967,7 +967,14 @@ public class JavaRuleGenerator {
         }
 
         if (e instanceof FieldExpr fe) {
-            return fe.name.toLowerCase(Locale.ROOT).contains("дата");
+            // Infer date type only from the attribute name (last logical-name segment).
+            // A document title such as "ходатайства" contains "дата" by coincidence.
+            String logicalName = fe.name;
+            int lastDot = logicalName.lastIndexOf('.');
+            String attributeName = logicalName.substring(lastDot + 1)
+                    .trim()
+                    .toLowerCase(Locale.ROOT);
+            return attributeName.equals("дата") || attributeName.startsWith("дата ");
         }
 
         if (e instanceof AddExpr a) {
