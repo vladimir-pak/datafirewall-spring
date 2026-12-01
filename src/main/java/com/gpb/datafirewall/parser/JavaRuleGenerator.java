@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * Важно: Janino НЕ поддерживает switch-expression, поэтому используем if/else.
  */
 public class JavaRuleGenerator {
-    public static final String GENERATOR_VERSION = "13-date-field-attribute";
+    public static final String GENERATOR_VERSION = "14-strict-conversions";
     private static final Pattern INTERVAL_PART = Pattern.compile(
             "\\G\\s*([+-]?\\d+)\\s+(years?|months?|weeks?|days?)\\b", Pattern.CASE_INSENSITIVE);
 
@@ -42,632 +42,654 @@ public class JavaRuleGenerator {
         private void close() { indent--; line("}"); }
     }
 
-    public String generate(String className, Expr expr) {
-        StringBuilder sb = new StringBuilder();
+    /** Rule header: source included verbatim in every generated rule. */
+    private static final String RULE_HEADER = """
+            import java.util.*;
+            import java.util.regex.*;
+            import java.time.*;
+            import java.time.format.*;
+            import com.gpb.datafirewall.model.Rule;
+            public class %s implements Rule {
+            """;
 
-        sb.append("import java.util.*;\n");
-        sb.append("import java.util.regex.*;\n");
-        sb.append("import java.time.*;\n");
-        sb.append("import java.time.format.*;\n");
-        sb.append("import com.gpb.datafirewall.model.Rule;\n");
-
-        sb.append("public class ").append(className).append(" implements Rule {\n");
-
-        sb.append("  private String toStringSafe(Object o){ return o==null?null:o.toString(); }\n");
-        sb.append("  private boolean isSqlNull(Object value){\n");
-        sb.append("    return value==null || value==MISSING || (value instanceof String && ((String)value).isEmpty());\n");
-        sb.append("  }\n");
-
-        sb.append("""
-                  // MISSING differs from a present JSON null and from the string "NULL".
-                  private static final Object MISSING = new Object();
-                  private static final int UNKNOWN = -1;
-                  private static final int FALSE = 0;
-                  private static final int TRUE = 1;
-                  private Object getField(java.util.Map<String,String> data, String key){
-                    String value = (String)data.get(key);
-                    return value != null || data.containsKey(key) ? value : MISSING;
-                  }
-                """);
-
-        sb.append("  private Double toDoubleOrNull(Object v){\n");
-        sb.append("    try { return v==null?null:Double.valueOf(v.toString()); }\n");
-        sb.append("    catch(Exception e){ return null; }\n");
-        sb.append("  }\n");
-
-        sb.append("  private Integer utf8Length(String s){\n");
-        sb.append("    return s==null ? null : Integer.valueOf(s.codePointCount(0, s.length()));\n");
-        sb.append("  }\n");
-
-        sb.append("  private Integer toIntOrNull(Object v){\n");
-        sb.append("    try {\n");
-        sb.append("      if(v==null) return null;\n");
-        sb.append("      String s = v.toString().trim();\n");
-        sb.append("      if(s.isEmpty()) return null;\n");
-        sb.append("      if(s.endsWith(\".0\")) s = s.substring(0, s.length()-2);\n");
-        sb.append("      return Integer.valueOf(s);\n");
-        sb.append("    } catch(Exception e){ return null; }\n");
-        sb.append("  }\n");
-
-        sb.append("  private String castString(Object v){\n");
-        sb.append("    if(v==null) return null;\n");
-        sb.append("    if(v instanceof Double){\n");
-        sb.append("      double d = ((Double)v).doubleValue();\n");
-        sb.append("      if(d == Math.rint(d)) return String.valueOf((long)d);\n");
-        sb.append("    }\n");
-        sb.append("    if(v instanceof Float){\n");
-        sb.append("      float f = ((Float)v).floatValue();\n");
-        sb.append("      if(f == Math.rint(f)) return String.valueOf((long)f);\n");
-        sb.append("    }\n");
-        sb.append("    return v.toString();\n");
-        sb.append("  }\n");
-
-        sb.append("  private String substringSql(Object src, Object startObj, Object lenObj){\n");
-        sb.append("    String s = toStringSafe(src);\n");
-        sb.append("    Integer start = toIntOrNull(startObj);\n");
-        sb.append("    Integer len = toIntOrNull(lenObj);\n");
-        sb.append("    if(s==null || start==null || len==null) return null;\n");
-        sb.append("    if(len <= 0) return \"\";\n");
-        sb.append("    int from;\n");
-        sb.append("    if(start > 0) from = start - 1;\n");
-        sb.append("    else if(start < 0) from = s.length() + start;\n");
-        sb.append("    else from = 0;\n");
-        sb.append("    if(from < 0 || from >= s.length()) return \"\";\n");
-        sb.append("    int to = (int)Math.min((long)from + len, (long)s.length());\n");
-        sb.append("    return s.substring(from, to);\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean regexp_like(Object v, Object p){\n");
-        sb.append("    String s = toStringSafe(v);\n");
-        sb.append("    String pat = toStringSafe(p);\n");
-        sb.append("    if(s==null || pat==null) return false;\n");
-        sb.append("    try{ return Pattern.compile(pat).matcher(s).find(); }catch(Exception e){ return false; }\n");
-        sb.append("  }\n");
-
-        sb.append("  private Object regexpSql(Object v, Object p){\n");
-        sb.append("    String value = toStringSafe(v);\n");
-        sb.append("    String pattern = toStringSafe(p);\n");
-        sb.append("    if(value == null || pattern == null) return MISSING;\n");
-        sb.append("    return Boolean.valueOf(Pattern.compile(pattern).matcher(value).find());\n");
-        sb.append("  }\n");
-
-        sb.append("  private LocalDate toDateOrNull(Object v){\n");
-        sb.append("    if(v==null) return null;\n");
-        sb.append("    if(v instanceof LocalDate) return (LocalDate)v;\n");
-        sb.append("    if(v instanceof LocalDateTime) return ((LocalDateTime)v).toLocalDate();\n");
-        sb.append("    if(v instanceof OffsetDateTime) return ((OffsetDateTime)v).toLocalDate();\n");
-        sb.append("    if(v instanceof ZonedDateTime) return ((ZonedDateTime)v).toLocalDate();\n");
-        sb.append("    String s = v.toString().replace(' ', 'T');\n");
-        sb.append("    if(s==null) return null;\n");
-        sb.append("    s = s.trim();\n");
-        sb.append("    if(s.isEmpty()) return null;\n");
-        sb.append("    try { return LocalDate.parse(s); }\n");
-        sb.append("    catch(DateTimeParseException ex){\n");
-        sb.append("      try {\n");
-        sb.append("        int idx = s.indexOf('T');\n");
-        sb.append("        if(idx > 0) return LocalDate.parse(s.substring(0, idx));\n");
-        sb.append("      } catch(Exception ignore) {}\n");
-        sb.append("      return null;\n");
-        sb.append("    }\n");
-        sb.append("  }\n");
-
-        sb.append("  private LocalDate current_date(){ return LocalDate.now(ZoneId.systemDefault()); }\n");
-        sb.append("  private LocalDate now(){ return LocalDate.now(ZoneId.systemDefault()); }\n");
-
-        sb.append("  private LocalDate years_add(Object date, Object years){\n");
-        sb.append("    LocalDate d = toDateOrNull(date);\n");
-        sb.append("    Double y = toDoubleOrNull(years);\n");
-        sb.append("    if(d==null || y==null) return null;\n");
-        sb.append("    return d.plusYears(y.longValue());\n");
-        sb.append("  }\n");
-
-        appendDateExpressionHelpers(sb);
-        appendSqlFunctionHelpers(sb);
-
-        sb.append("  private String replace(Object src, Object target, Object replacement){\n");
-        sb.append("    String s = toStringSafe(src);\n");
-        sb.append("    String t = toStringSafe(target);\n");
-        sb.append("    String r = toStringSafe(replacement);\n");
-        sb.append("    if(s==null || t==null || r==null) return s;\n");
-        sb.append("    return s.replace(t, r);\n");
-        sb.append("  }\n");
-
-        sb.append("  private String utf8_lower(Object v){\n");
-        sb.append("    String s = toStringSafe(v);\n");
-        sb.append("    return s==null ? null : s.toLowerCase(Locale.ROOT);\n");
-        sb.append("  }\n");
-
-        sb.append("  private String trim(Object v){\n");
-        sb.append("    String s = toStringSafe(v);\n");
-        sb.append("    return s==null ? null : s.trim();\n");
-        sb.append("  }\n");
-
-        sb.append("  private String concat(Object... args){\n");
-        sb.append("    StringBuilder sb = new StringBuilder();\n");
-        sb.append("    if(args!=null){\n");
-        sb.append("      for(Object a : args){\n");
-        sb.append("        String s = toStringSafe(a);\n");
-        sb.append("        if(s!=null) sb.append(s);\n");
-        sb.append("      }\n");
-        sb.append("    }\n");
-        sb.append("    return sb.toString();\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean numEq(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && Double.compare(da,db)==0; }\n");
-        // Вызывается только для числового равенства с литералом 0 или 1.
-        // Boolean распознаётся до числового парсинга, без NumberFormatException.
-        sb.append("  private boolean numEqBoolean(Object value, boolean expected){\n");
-        sb.append("    if(value==null) return false;\n");
-        sb.append("    if(value instanceof String){\n");
-        sb.append("      String s=(String)value;\n");
-        sb.append("      if(s.length()==1) return s.charAt(0)==(expected?'1':'0');\n");
-        sb.append("      if(\"true\".equalsIgnoreCase(s)) return expected;\n");
-        sb.append("      if(\"false\".equalsIgnoreCase(s)) return !expected;\n");
-        sb.append("    } else if(value instanceof Boolean){\n");
-        sb.append("      return ((Boolean)value).booleanValue()==expected;\n");
-        sb.append("    }\n");
-        sb.append("    Double number=toDoubleOrNull(value);\n");
-        sb.append("    return number!=null && Double.compare(number.doubleValue(),expected?1d:0d)==0;\n");
-        sb.append("  }\n");
-        sb.append("  private boolean numNe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && Double.compare(da,db)!=0; }\n");
-        sb.append("  private boolean numGt(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da>db; }\n");
-        sb.append("  private boolean numLt(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da<db; }\n");
-        sb.append("  private boolean numGe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da>=db; }\n");
-        sb.append("  private boolean numLe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da<=db; }\n");
-
-        sb.append("  private boolean dateEq(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isEqual(db); }\n");
-        sb.append("  private boolean dateNe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && !da.isEqual(db); }\n");
-        sb.append("  private boolean dateGt(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isAfter(db); }\n");
-        sb.append("  private boolean dateLt(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isBefore(db); }\n");
-        sb.append("  private boolean dateGe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && (da.isAfter(db)||da.isEqual(db)); }\n");
-        sb.append("  private boolean dateLe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && (da.isBefore(db)||da.isEqual(db)); }\n");
-
-        sb.append("  private Object add(Object a, Object b){\n");
-        sb.append("    if(a instanceof Period && b instanceof Period) return ((Period)a).plus((Period)b);\n");
-        sb.append("    if(b instanceof Period){ if(a instanceof LocalDateTime) return ((LocalDateTime)a).plus((Period)b); if(a instanceof ZonedDateTime) return ((ZonedDateTime)a).plus((Period)b); LocalDate d=toDateOrNull(a); return d==null?null:d.plus((Period)b); }\n");
-        sb.append("    if(a instanceof Period){ if(b instanceof LocalDateTime) return ((LocalDateTime)b).plus((Period)a); if(b instanceof ZonedDateTime) return ((ZonedDateTime)b).plus((Period)a); LocalDate d=toDateOrNull(b); return d==null?null:d.plus((Period)a); }\n");
-        sb.append("    Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);\n");
-        sb.append("    if(da!=null && db!=null) return da+db;\n");
-        sb.append("    return null;\n");
-        sb.append("  }\n");
-
-        sb.append("  private Object sub(Object a, Object b){\n");
-        sb.append("    if(a instanceof Period && b instanceof Period) return ((Period)a).minus((Period)b);\n");
-        sb.append("    if(b instanceof Period){ if(a instanceof LocalDateTime) return ((LocalDateTime)a).minus((Period)b); if(a instanceof ZonedDateTime) return ((ZonedDateTime)a).minus((Period)b); LocalDate d=toDateOrNull(a); return d==null?null:d.minus((Period)b); }\n");
-        sb.append("    Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);\n");
-        sb.append("    if(da!=null && db!=null) return da-db;\n");
-        sb.append("    return null;\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean isIntegralObject(Object v){\n");
-        sb.append("    if(v instanceof Byte || v instanceof Short || v instanceof Integer || v instanceof Long) return true;\n");
-        sb.append("    if(v instanceof String) return ((String)v).matches(\"-?\\\\d+\");\n");
-        sb.append("    return false;\n");
-        sb.append("  }\n");
-
-        sb.append("  private Object mul(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); if(da!=null && db!=null) return da*db; return null; }\n");
-        sb.append("  private Object div(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); if(da!=null && db!=null && db!=0d) return da/db; return null; }\n");
-        sb.append("  private Object mod(Object a, Object b){\n");
-        sb.append("    if(isIntegralObject(a) && isIntegralObject(b)){\n");
-        sb.append("      Long la = toLongOrNull(a);\n");
-        sb.append("      Long lb = toLongOrNull(b);\n");
-        sb.append("      if(la!=null && lb!=null && lb!=0L) return la % lb;\n");
-        sb.append("    }\n");
-        sb.append("    Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);\n");
-        sb.append("    if(da!=null && db!=null && db!=0d) return da%db;\n");
-        sb.append("    return null;\n");
-        sb.append("  }\n");
-
-        sb.append("  private String sqlLikeToRegex(String pattern){\n");
-        sb.append("    if(pattern==null) return null;\n");
-        sb.append("    StringBuilder out = new StringBuilder();\n");
-        sb.append("    out.append(\"^\");\n");
-        sb.append("    for(int i=0;i<pattern.length();i++){\n");
-        sb.append("      char c = pattern.charAt(i);\n");
-        sb.append("      if(c=='%'){\n");
-        sb.append("        out.append(\".*\");\n");
-        sb.append("      } else if(c=='_'){\n");
-        sb.append("        out.append(\".\");\n");
-        sb.append("      } else {\n");
-        sb.append("        if(\"\\\\.[]{}()+-^$?|*\".indexOf(c) >= 0){\n");
-        sb.append("          out.append(\"\\\\\\\\\");\n");
-        sb.append("        }\n");
-        sb.append("        out.append(c);\n");
-        sb.append("      }\n");
-        sb.append("    }\n");
-        sb.append("    out.append(\"$\");\n");
-        sb.append("    return out.toString();\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean likeSql(Object value, String pattern){\n");
-        sb.append("    String s = toStringSafe(value);\n");
-        sb.append("    if(s==null || pattern==null) return false;\n");
-        sb.append("    try{\n");
-        sb.append("      return Pattern.compile(sqlLikeToRegex(pattern), Pattern.DOTALL).matcher(s).matches();\n");
-        sb.append("    } catch(Exception e){ return false; }\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean notLikeSql(Object value, String pattern){\n");
-        sb.append("    String s = toStringSafe(value);\n");
-        sb.append("    if(s==null || pattern==null) return false;\n");
-        sb.append("    try{\n");
-        sb.append("      return !Pattern.compile(sqlLikeToRegex(pattern), Pattern.DOTALL).matcher(s).matches();\n");
-        sb.append("    } catch(Exception e){ return false; }\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean inSql(Object value, Object... options){\n");
-        sb.append("    if(value==null || options==null) return false;\n");
-        sb.append("    for(Object option : options){\n");
-        sb.append("      if(option!=null && sqlEquals(value, option)) return true;\n");
-        sb.append("    }\n");
-        sb.append("    return false;\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean notInSql(Object value, Object... options){\n");
-        sb.append("    if(value==null || options==null) return false;\n");
-        sb.append("    boolean hasNullOption = false;\n");
-        sb.append("    for(Object option : options){\n");
-        sb.append("      if(option==null){\n");
-        sb.append("        hasNullOption = true;\n");
-        sb.append("        continue;\n");
-        sb.append("      }\n");
-        sb.append("      if(sqlEquals(value, option)) return false;\n");
-        sb.append("    }\n");
-        sb.append("    if(hasNullOption) return false;\n");
-        sb.append("    return true;\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean betweenSql(Object value, Object from, Object to){\n");
-        sb.append("    if(value==null || from==null || to==null) return false;\n");
-        sb.append("    if(value instanceof Period || from instanceof Period || to instanceof Period){\n");
-        sb.append("      if(!(value instanceof Period) || !(from instanceof Period) || !(to instanceof Period)) return false;\n");
-        sb.append("      long v=intervalDays((Period)value); return v>=intervalDays((Period)from) && v<=intervalDays((Period)to);\n");
-        sb.append("    }\n");
-        sb.append("    if(isTimestampObject(value) || isTimestampObject(from) || isTimestampObject(to)){\n");
-        sb.append("      return timestampCompare(value,\">=\",from) && timestampCompare(value,\"<=\",to);\n");
-        sb.append("    }\n");
-        sb.append("    Double v = toDoubleOrNull(value);\n");
-        sb.append("    Double f = toDoubleOrNull(from);\n");
-        sb.append("    Double t = toDoubleOrNull(to);\n");
-        sb.append("    if(v!=null && f!=null && t!=null){\n");
-        sb.append("      return v >= f && v <= t;\n");
-        sb.append("    }\n");
-        sb.append("    LocalDate dv = toDateOrNull(value);\n");
-        sb.append("    LocalDate df = toDateOrNull(from);\n");
-        sb.append("    LocalDate dt = toDateOrNull(to);\n");
-        sb.append("    if(dv!=null && df!=null && dt!=null){\n");
-        sb.append("      return !dv.isBefore(df) && !dv.isAfter(dt);\n");
-        sb.append("    }\n");
-        sb.append("    String sv = toStringSafe(value);\n");
-        sb.append("    String sf = toStringSafe(from);\n");
-        sb.append("    String st = toStringSafe(to);\n");
-        sb.append("    if(sv==null || sf==null || st==null) return false;\n");
-        sb.append("    return sv.compareTo(sf) >= 0 && sv.compareTo(st) <= 0;\n");
-        sb.append("  }\n");
-
-        sb.append("  private boolean notBetweenSql(Object value, Object from, Object to){\n");
-        sb.append("    if(value==null || from==null || to==null) return false;\n");
-        sb.append("    return !betweenSql(value, from, to);\n");
-        sb.append("  }\n");
-
-        sb.append("  private Long toLongOrNull(Object v){\n");
-        sb.append("    try {\n");
-        sb.append("      if(v==null) return null;\n");
-        sb.append("      String s = v.toString().trim();\n");
-        sb.append("      if(s.isEmpty()) return null;\n");
-        sb.append("      if(s.endsWith(\".0\")) s = s.substring(0, s.length()-2);\n");
-        sb.append("      return Long.valueOf(s);\n");
-        sb.append("    } catch(Exception e){ return null; }\n");
-        sb.append("  }\n");
-
-        GenerationContext requiredFields = new GenerationContext();
-        String condition = genBool(expr, requiredFields);
-        appendReferencedFields(sb, requiredFields);
-
-        sb.append("  public boolean apply(java.util.Map<String,String> data){\n");
-        sb.append("    if(data==null) return false;\n");
-        sb.append("    try{\n");
-        sb.append(requiredFields.statements);
-        sb.append("      return ").append(condition).append(" == TRUE;\n");
-        sb.append("    } catch(Exception e){\n");
-        sb.append("      return false;\n");
-        sb.append("    }\n");
-        sb.append("  }\n");
-
-        sb.append("}\n");
-
-        return sb.toString();
-    }
-
-    private void appendReferencedFields(StringBuilder sb, Set<String> referencedFields) {
-        if (referencedFields.isEmpty()) {
-            sb.append("  private static final Set<String> REFERENCED_FIELDS = Set.of();\n");
-        } else {
-            sb.append("  private static final Set<String> REFERENCED_FIELDS = Set.of(\n");
-
-            int index = 0;
-            for (String field : referencedFields) {
-                sb.append("      \"")
-                        .append(escapeJava(field))
-                        .append("\"");
-
-                if (++index < referencedFields.size()) {
-                    sb.append(",");
+    /** Value and conversion helpers: source included verbatim in every generated rule. */
+    private static final String VALUE_AND_CONVERSION_HELPERS = """
+              private String toStringSafe(Object o){ return o==null?null:o.toString(); }
+              private boolean isSqlNull(Object value){
+                return value==null || value==MISSING || (value instanceof String && ((String)value).isEmpty());
+              }
+              // MISSING differs from a present JSON null and from the string "NULL".
+              private static final Object MISSING = new Object();
+              private static final int UNKNOWN = -1;
+              private static final int FALSE = 0;
+              private static final int TRUE = 1;
+              private Object getField(java.util.Map<String,String> data, String key){
+                String value = (String)data.get(key);
+                return value != null || data.containsKey(key) ? value : MISSING;
+              }
+              private IllegalArgumentException conversionError(String type, Object value, Throwable cause){
+                String text=String.valueOf(value).replace('\\n',' ').replace('\\r',' ');
+                if(text.length()>100) text=text.substring(0,100)+"...";
+                return new IllegalArgumentException("Cannot convert value ["+text+"] to "+type,cause);
+              }
+              private boolean isEmptySqlValue(Object v){
+                return v==null || v instanceof String && ((String)v).trim().isEmpty();
+              }
+              private Double toDoubleOrNull(Object v){
+                if(isEmptySqlValue(v)) return null;
+                try {
+                  double d=Double.parseDouble(v.toString().trim());
+                  if(!Double.isFinite(d)) throw new NumberFormatException("Non-finite number");
+                  return Double.valueOf(d);
+                } catch(NumberFormatException e){ throw conversionError("DOUBLE",v,e); }
+              }
+              private Double tryDoubleOrNull(Object v){
+                try { return toDoubleOrNull(v); }
+                catch(IllegalArgumentException ex){ return null; }
+              }
+              private Integer utf8Length(String s){
+                return s==null ? null : Integer.valueOf(s.codePointCount(0, s.length()));
+              }
+              private Integer toIntOrNull(Object v){
+                if(isEmptySqlValue(v)) return null;
+                String s=v.toString().trim();
+                if(s.endsWith(".0")) s=s.substring(0,s.length()-2);
+                try { return Integer.valueOf(s); }
+                catch(NumberFormatException ex){ throw conversionError("INTEGER",v,ex); }
+              }
+              private String castString(Object v){
+                if(v==null) return null;
+                if(v instanceof Double){
+                  double d = ((Double)v).doubleValue();
+                  if(d == Math.rint(d)) return String.valueOf((long)d);
                 }
-                sb.append("\n");
-            }
+                if(v instanceof Float){
+                  float f = ((Float)v).floatValue();
+                  if(f == Math.rint(f)) return String.valueOf((long)f);
+                }
+                return v.toString();
+              }
+            """;
 
-            sb.append("  );\n");
+    /** String and regex helpers: source included verbatim in every generated rule. */
+    private static final String STRING_AND_REGEX_HELPERS = """
+              private String substringSql(Object src, Object startObj, Object lenObj){
+                String s = toStringSafe(src);
+                Integer start = toIntOrNull(startObj);
+                Integer len = toIntOrNull(lenObj);
+                if(s==null || start==null || len==null) return null;
+                if(len <= 0) return "";
+                int from;
+                if(start > 0) from = start - 1;
+                else if(start < 0) from = s.length() + start;
+                else from = 0;
+                if(from < 0 || from >= s.length()) return "";
+                int to = (int)Math.min((long)from + len, (long)s.length());
+                return s.substring(from, to);
+              }
+              private boolean regexp_like(Object v, Object p){
+                String s = toStringSafe(v);
+                String pat = toStringSafe(p);
+                if(s==null || pat==null) return false;
+                return Pattern.compile(pat).matcher(s).find();
+              }
+              private Object regexpSql(Object v, Object p){
+                String value = toStringSafe(v);
+                String pattern = toStringSafe(p);
+                if(value == null || pattern == null) return MISSING;
+                return Boolean.valueOf(Pattern.compile(pattern).matcher(value).find());
+              }
+            """;
+
+    /** Date helpers: source included verbatim in every generated rule. */
+    private static final String DATE_HELPERS = """
+              private LocalDate toDateOrNull(Object v){
+                if(isEmptySqlValue(v)) return null;
+                if(v instanceof LocalDate) return (LocalDate)v;
+                if(v instanceof LocalDateTime) return ((LocalDateTime)v).toLocalDate();
+                if(v instanceof OffsetDateTime) return ((OffsetDateTime)v).toLocalDate();
+                if(v instanceof ZonedDateTime) return ((ZonedDateTime)v).toLocalDate();
+                String text=v.toString().trim().replace(' ','T');
+                try { return LocalDate.parse(text); } catch(DateTimeParseException ex) {}
+                try { return LocalDateTime.parse(text).toLocalDate(); } catch(DateTimeParseException ex) {}
+                try { return OffsetDateTime.parse(text).toLocalDate(); } catch(DateTimeParseException ex) {}
+                throw conversionError("DATE",v,null);
+              }
+              private LocalDate tryDateOrNull(Object v){
+                try { return toDateOrNull(v); }
+                catch(IllegalArgumentException ex){ return null; }
+              }
+              private LocalDate current_date(){ return LocalDate.now(ZoneId.systemDefault()); }
+              private LocalDate now(){ return LocalDate.now(ZoneId.systemDefault()); }
+              private LocalDate years_add(Object date, Object years){
+                LocalDate d = toDateOrNull(date);
+                Double y = toDoubleOrNull(years);
+                if(d==null || y==null) return null;
+                return d.plusYears(y.longValue());
+              }
+            """;
+
+    /** Date expression helpers: source included verbatim in every generated rule. */
+    private static final String DATE_EXPRESSION_HELPERS = """
+              private Period ageSql(Object endValue, Object startValue){
+                LocalDate end = toDateOrNull(endValue);
+                LocalDate start = toDateOrNull(startValue);
+                if(end==null || start==null) return null;
+                int sign = end.isBefore(start) ? -1 : 1;
+                LocalDate earlier = sign < 0 ? end : start;
+                LocalDate later = sign < 0 ? start : end;
+                int years = later.getYear() - earlier.getYear();
+                int months = later.getMonthValue() - earlier.getMonthValue();
+                int days = later.getDayOfMonth() - earlier.getDayOfMonth();
+                // PostgreSQL AGE borrows days from the earlier date's month.
+                if(days < 0){ days += earlier.lengthOfMonth(); months--; }
+                if(months < 0){ months += 12; years--; }
+                return Period.of(sign * years, sign * months, sign * days);
+              }
+              private Number extractSql(String unit, Object value){
+                if(value==null) return null;
+                if(value instanceof Period){
+                  Period p = (Period)value;
+                  long months = p.toTotalMonths();
+                  if("year".equals(unit)) return Long.valueOf(months / 12);
+                  if("month".equals(unit)) return Long.valueOf(months % 12);
+                  if("day".equals(unit)) return Long.valueOf(p.getDays());
+                  throw new IllegalArgumentException("Unsupported EXTRACT unit for interval: " + unit);
+                }
+                if(isTimestampObject(value)){
+                  LocalDateTime t = toTimestampOrNull(value);
+                  if("hour".equals(unit)) return Long.valueOf(t.getHour());
+                  if("minute".equals(unit)) return Long.valueOf(t.getMinute());
+                  if("second".equals(unit)) return Double.valueOf(t.getSecond()+t.getNano()/1000000000d);
+                  if("milliseconds".equals(unit)) return Double.valueOf(t.getSecond()*1000d+t.getNano()/1000000d);
+                  if("microseconds".equals(unit)) return Double.valueOf(t.getSecond()*1000000d+t.getNano()/1000d);
+                  if("epoch".equals(unit)) {
+                    if(value instanceof LocalDateTime) return Double.valueOf(t.toEpochSecond(ZoneOffset.UTC)+t.getNano()/1000000000d);
+                    Instant instant=timestampInstant(value);
+                    return Double.valueOf(instant.getEpochSecond()+instant.getNano()/1000000000d);
+                  }
+                }
+                LocalDate d = toDateOrNull(value);
+                if(d==null) return null;
+                if("epoch".equals(unit)) return Long.valueOf(d.toEpochDay()*86400L);
+                if("year".equals(unit)) return Long.valueOf(d.getYear());
+                if("month".equals(unit)) return Long.valueOf(d.getMonthValue());
+                if("day".equals(unit)) return Long.valueOf(d.getDayOfMonth());
+                if("quarter".equals(unit)) return Long.valueOf((d.getMonthValue() - 1) / 3 + 1);
+                if("dow".equals(unit)) return Long.valueOf(d.getDayOfWeek().getValue() % 7);
+                if("isodow".equals(unit)) return Long.valueOf(d.getDayOfWeek().getValue());
+                if("doy".equals(unit)) return Long.valueOf(d.getDayOfYear());
+                if("week".equals(unit)) return Long.valueOf(d.get(java.time.temporal.IsoFields.WEEK_OF_WEEK_BASED_YEAR));
+                if("isoyear".equals(unit)) return Long.valueOf(d.get(java.time.temporal.IsoFields.WEEK_BASED_YEAR));
+                throw new IllegalArgumentException("Unsupported EXTRACT unit for date: " + unit);
+              }
+              private boolean compareIntervalSql(Object left, String op, Object right){
+                if(left==null || right==null) return false;
+                Period a = (Period)left;
+                Period b = (Period)right;
+                // PostgreSQL interval comparisons treat a month as 30 days.
+                int cmp = Long.compare(intervalDays(a), intervalDays(b));
+                if("=".equals(op)) return cmp==0;
+                if("!=".equals(op) || "<>".equals(op)) return cmp!=0;
+                if(">".equals(op)) return cmp>0;
+                if("<".equals(op)) return cmp<0;
+                if(">=".equals(op)) return cmp>=0;
+                if("<=".equals(op)) return cmp<=0;
+                throw new IllegalArgumentException("Unsupported interval comparison: " + op);
+              }
+            """;
+
+    /** Sql function helpers: source included verbatim in every generated rule. */
+    private static final String SQL_FUNCTION_HELPERS = """
+              private boolean decodeMatch(Object value, Object search, int mode){
+                if(value==null || search==null) return value==search;
+                if(mode==1){
+                  java.math.BigDecimal left, right;
+                  try { left=new java.math.BigDecimal(value.toString().trim()); }
+                  catch(NumberFormatException ex){ throw conversionError("NUMERIC",value,ex); }
+                  try { right=new java.math.BigDecimal(search.toString().trim()); }
+                  catch(NumberFormatException ex){ throw conversionError("NUMERIC",search,ex); }
+                  return left.compareTo(right)==0;
+                }
+                if(mode==2) return dateEq(value,search);
+                if(mode==3) return timestampCompare(value,"=",search);
+                if(mode==4) return sqlEquals(value,search);
+                return java.util.Objects.equals(toStringSafe(value),toStringSafe(search));
+              }
+              private Period negateInterval(Object value){
+                return value==null ? null : ((Period)value).negated();
+              }
+              private long intervalDays(Period value){
+                return value.toTotalMonths() * 30L + value.getDays();
+              }
+              private LocalDateTime toTimestampOrNull(Object value){
+                if(value==null) return null;
+                if(value instanceof LocalDateTime) return (LocalDateTime)value;
+                if(value instanceof LocalDate) return ((LocalDate)value).atStartOfDay();
+                if(value instanceof Instant) return LocalDateTime.ofInstant((Instant)value, ZoneId.systemDefault());
+                if(value instanceof OffsetDateTime) return LocalDateTime.ofInstant(((OffsetDateTime)value).toInstant(),ZoneId.systemDefault());
+                if(value instanceof ZonedDateTime) return LocalDateTime.ofInstant(((ZonedDateTime)value).toInstant(),ZoneId.systemDefault());
+                String s=value.toString().trim().replace(' ', 'T');
+                try { return LocalDateTime.parse(s); } catch(DateTimeException ex) {}
+                try { return LocalDateTime.ofInstant(OffsetDateTime.parse(s).toInstant(),ZoneId.systemDefault()); } catch(DateTimeException ex) {}
+                try { return LocalDate.parse(s).atStartOfDay(); }
+                catch(DateTimeException ex) { throw conversionError("TIMESTAMP",value,ex); }
+              }
+              private ZonedDateTime timestampSql(Object value, String pattern){
+                if(value==null) return null;
+                if(pattern==null){
+                  Double seconds=tryDoubleOrNull(value);
+                  if(seconds==null){
+                    if(isTimestampObject(value)){ Instant instant=timestampInstant(value); return instant==null?null:instant.atZone(ZoneId.systemDefault()); }
+                    try { return OffsetDateTime.parse(value.toString().trim().replace(' ', 'T')).toInstant().atZone(ZoneId.systemDefault()); } catch(DateTimeException ex) {}
+                    LocalDateTime t=toTimestampOrNull(value); return t==null?null:t.atZone(ZoneId.systemDefault());
+                  }
+                  if(!Double.isFinite(seconds.doubleValue())) throw conversionError("EPOCH TIMESTAMP",value,null);
+                  long whole=(long)Math.floor(seconds.doubleValue());
+                  long nanos=Math.round((seconds.doubleValue()-whole)*1000000000d);
+                  try { return Instant.ofEpochSecond(whole,nanos).atZone(ZoneId.systemDefault()); }
+                  catch(DateTimeException ex){ throw conversionError("EPOCH TIMESTAMP",value,ex); }
+                }
+                try {
+                  DateTimeFormatterBuilder builder=new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern(pattern)
+                    .parseDefaulting(java.time.temporal.ChronoField.YEAR,1970)
+                    .parseDefaulting(java.time.temporal.ChronoField.MONTH_OF_YEAR,1)
+                    .parseDefaulting(java.time.temporal.ChronoField.DAY_OF_MONTH,1)
+                    .parseDefaulting(java.time.temporal.ChronoField.MINUTE_OF_HOUR,0)
+                    .parseDefaulting(java.time.temporal.ChronoField.SECOND_OF_MINUTE,0);
+                  if(pattern.indexOf('h')<0) builder.parseDefaulting(java.time.temporal.ChronoField.HOUR_OF_DAY,0);
+                  DateTimeFormatter formatter=builder.toFormatter(Locale.ENGLISH).withResolverStyle(ResolverStyle.STRICT);
+                  java.time.temporal.TemporalAccessor parsed=formatter.parse(value.toString().trim());
+                  if(parsed.isSupported(java.time.temporal.ChronoField.OFFSET_SECONDS)){
+                    return OffsetDateTime.from(parsed).toInstant().atZone(ZoneId.systemDefault());
+                  }
+                  return LocalDateTime.from(parsed).atZone(ZoneId.systemDefault());
+                } catch(DateTimeException ex){ throw conversionError("TIMESTAMP",value,ex); }
+              }
+              private boolean timestampCompare(Object a, String op, Object b){
+                LocalDateTime left=toTimestampOrNull(a), right=toTimestampOrNull(b);
+                if(left==null || right==null) return false;
+                int cmp;
+                if(a instanceof ZonedDateTime || a instanceof OffsetDateTime || a instanceof Instant
+                    || b instanceof ZonedDateTime || b instanceof OffsetDateTime || b instanceof Instant){
+                  cmp=timestampInstant(a).compareTo(timestampInstant(b));
+                } else cmp=left.compareTo(right);
+                if("=".equals(op)) return cmp==0;
+                if("!=".equals(op)||"<>".equals(op)) return cmp!=0;
+                if(">".equals(op)) return cmp>0;
+                if("<".equals(op)) return cmp<0;
+                if(">=".equals(op)) return cmp>=0;
+                if("<=".equals(op)) return cmp<=0;
+                throw new IllegalArgumentException("Unsupported timestamp comparison: "+op);
+              }
+              private boolean isTimestampObject(Object value){
+                return value instanceof LocalDateTime || value instanceof ZonedDateTime || value instanceof OffsetDateTime || value instanceof Instant;
+              }
+              private Instant timestampInstant(Object value){
+                if(value instanceof Instant) return (Instant)value;
+                if(value instanceof ZonedDateTime) return ((ZonedDateTime)value).toInstant();
+                if(value instanceof OffsetDateTime) return ((OffsetDateTime)value).toInstant();
+                LocalDateTime t=toTimestampOrNull(value);
+                return t==null?null:t.atZone(ZoneId.systemDefault()).toInstant();
+              }
+              private boolean sqlEquals(Object left, Object right){
+                if(left instanceof Period || right instanceof Period){
+                  return left instanceof Period && right instanceof Period
+                    && intervalDays((Period)left)==intervalDays((Period)right);
+                }
+                if(isTimestampObject(left) || isTimestampObject(right)){
+                  return timestampCompare(left,"=",right);
+                }
+                if(left instanceof LocalDate || right instanceof LocalDate){
+                  return dateEq(left,right);
+                }
+                return java.util.Objects.equals(left,right);
+              }
+              private String utf8Substring(Object src, Object startObj, Object lenObj){
+                String s=toStringSafe(src);
+                Integer start=toIntOrNull(startObj), len=toIntOrNull(lenObj);
+                if(s==null || start==null || len==null) return null;
+                if(len.intValue()<=0) return "";
+                int count=s.codePointCount(0,s.length());
+                long from=start.intValue()>0 ? (long)start.intValue()-1 : start.intValue()<0 ? (long)count+start.intValue() : 0;
+                if(from<0 || from>=count) return "";
+                int to=(int)Math.min(from+len.intValue(),(long)count);
+                return s.substring(s.offsetByCodePoints(0,(int)from),s.offsetByCodePoints(0,to));
+              }
+              private String btrimSql(Object value, Object characters){
+                String s=toStringSafe(value), chars=toStringSafe(characters);
+                if(s==null || chars==null) return null;
+                int from=0, to=s.length();
+                while(from<to){
+                  int cp=s.codePointAt(from);
+                  if(chars.indexOf(cp)<0) break;
+                  from+=Character.charCount(cp);
+                }
+                while(to>from){
+                  int cp=s.codePointBefore(to);
+                  if(chars.indexOf(cp)<0) break;
+                  to-=Character.charCount(cp);
+                }
+                return s.substring(from,to);
+              }
+              private Double absSql(Object value){
+                Double n=toDoubleOrNull(value);
+                return n==null ? null : Double.valueOf(Math.abs(n.doubleValue()));
+              }
+              private String postgresRegex(String pattern){
+                String[] classes={"alnum","alpha","ascii","blank","cntrl","digit","graph","lower","print","punct","space","upper","xdigit"};
+                String[] names={"Alnum","Alpha","ASCII","Blank","Cntrl","Digit","Graph","Lower","Print","Punct","Space","Upper","XDigit"};
+                String out=pattern;
+                for(int i=0;i<classes.length;i++) out=out.replace("[:"+classes[i]+":]","\\\\p{"+names[i]+"}");
+                out=out.replace("\\\\m","(?<!\\\\w)(?=\\\\w)").replace("\\\\M","(?<=\\\\w)(?!\\\\w)");
+                return out.replace("\\\\y","\\\\b").replace("\\\\Y","\\\\B");
+              }
+              private String regexReplacement(java.util.regex.Matcher match, String replacement){
+                StringBuilder out=new StringBuilder();
+                for(int i=0;i<replacement.length();i++){
+                  char c=replacement.charAt(i);
+                  if(c=='\\\\' && i+1<replacement.length()){
+                    char next=replacement.charAt(++i);
+                    if(next>='1' && next<='9'){
+                      int group=next-'0';
+                      String value=group<=match.groupCount() ? match.group(group) : null;
+                      if(value!=null) out.append(value);
+                    } else if(next=='&') out.append(match.group());
+                    else if(next=='\\\\') out.append('\\\\');
+                    else out.append('\\\\').append(next);
+                  } else out.append(c);
+                }
+                return out.toString();
+              }
+              private String regexpReplaceSql(Object value, Object patternValue, Object replacementValue, Object flagsValue){
+                String s=toStringSafe(value), regex=toStringSafe(patternValue), replacement=toStringSafe(replacementValue), flags=toStringSafe(flagsValue);
+                if(s==null || regex==null || replacement==null || flags==null) return null;
+                int options=Pattern.UNICODE_CHARACTER_CLASS|Pattern.DOTALL;
+                boolean global=false, quoted=false;
+                for(int i=0;i<flags.length();i++){
+                  char flag=flags.charAt(i);
+                  if(flag=='g') global=true;
+                  else if(flag=='i') options|=Pattern.CASE_INSENSITIVE|Pattern.UNICODE_CASE;
+                  else if(flag=='c') options&=~Pattern.CASE_INSENSITIVE;
+                  else if(flag=='s') { options|=Pattern.DOTALL; options&=~Pattern.MULTILINE; }
+                  else if(flag=='n'||flag=='m') { options&=~Pattern.DOTALL; options|=Pattern.MULTILINE; }
+                  else if(flag=='p') { options&=~Pattern.DOTALL; options&=~Pattern.MULTILINE; }
+                  else if(flag=='w') options|=Pattern.DOTALL|Pattern.MULTILINE;
+                  else if(flag=='x') options|=Pattern.COMMENTS;
+                  else if(flag=='t') options&=~Pattern.COMMENTS;
+                  else if(flag=='q') quoted=true;
+                  else throw new IllegalArgumentException("Unsupported REGEXP_REPLACE flag: "+flag);
+                }
+                if(quoted) options&=~Pattern.COMMENTS;
+                java.util.regex.Matcher matcher=Pattern.compile(quoted ? Pattern.quote(regex) : postgresRegex(regex),options).matcher(s);
+                StringBuilder out=new StringBuilder();
+                int end=0;
+                while(matcher.find()){
+                  out.append(s.substring(end,matcher.start())).append(regexReplacement(matcher,replacement));
+                  end=matcher.end();
+                  if(!global) break;
+                }
+                return out.append(s.substring(end)).toString();
+              }
+            """;
+
+    /** Comparison helpers: source included verbatim in every generated rule. */
+    private static final String COMPARISON_HELPERS = """
+              private String replace(Object src, Object target, Object replacement){
+                String s = toStringSafe(src);
+                String t = toStringSafe(target);
+                String r = toStringSafe(replacement);
+                if(s==null || t==null || r==null) return s;
+                return s.replace(t, r);
+              }
+              private String utf8_lower(Object v){
+                String s = toStringSafe(v);
+                return s==null ? null : s.toLowerCase(Locale.ROOT);
+              }
+              private String trim(Object v){
+                String s = toStringSafe(v);
+                return s==null ? null : s.trim();
+              }
+              private String concat(Object... args){
+                StringBuilder sb = new StringBuilder();
+                if(args!=null){
+                  for(Object a : args){
+                    String s = toStringSafe(a);
+                    if(s!=null) sb.append(s);
+                  }
+                }
+                return sb.toString();
+              }
+              private boolean numEq(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && Double.compare(da,db)==0; }
+              private boolean numEqBoolean(Object value, boolean expected){
+                if(value==null) return false;
+                if(value instanceof String){
+                  String s=(String)value;
+                  if(s.length()==1 && (s.charAt(0)=='1'||s.charAt(0)=='0')) return s.charAt(0)==(expected?'1':'0');
+                  if("true".equalsIgnoreCase(s)) return expected;
+                  if("false".equalsIgnoreCase(s)) return !expected;
+                } else if(value instanceof Boolean){
+                  return ((Boolean)value).booleanValue()==expected;
+                }
+                Double number=toDoubleOrNull(value);
+                return number!=null && Double.compare(number.doubleValue(),expected?1d:0d)==0;
+              }
+              private boolean numNe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && Double.compare(da,db)!=0; }
+              private boolean numGt(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da>db; }
+              private boolean numLt(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da<db; }
+              private boolean numGe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da>=db; }
+              private boolean numLe(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); return da!=null && db!=null && da<=db; }
+              private boolean dateEq(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isEqual(db); }
+              private boolean dateNe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && !da.isEqual(db); }
+              private boolean dateGt(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isAfter(db); }
+              private boolean dateLt(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && da.isBefore(db); }
+              private boolean dateGe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && (da.isAfter(db)||da.isEqual(db)); }
+              private boolean dateLe(Object a, Object b){ LocalDate da=toDateOrNull(a), db=toDateOrNull(b); return da!=null && db!=null && (da.isBefore(db)||da.isEqual(db)); }
+              private Object add(Object a, Object b){
+                if(a instanceof Period && b instanceof Period) return ((Period)a).plus((Period)b);
+                if(b instanceof Period){ if(a instanceof LocalDateTime) return ((LocalDateTime)a).plus((Period)b); if(a instanceof ZonedDateTime) return ((ZonedDateTime)a).plus((Period)b); LocalDate d=toDateOrNull(a); return d==null?null:d.plus((Period)b); }
+                if(a instanceof Period){ if(b instanceof LocalDateTime) return ((LocalDateTime)b).plus((Period)a); if(b instanceof ZonedDateTime) return ((ZonedDateTime)b).plus((Period)a); LocalDate d=toDateOrNull(b); return d==null?null:d.plus((Period)a); }
+                Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);
+                if(da!=null && db!=null) return da+db;
+                return null;
+              }
+              private Object sub(Object a, Object b){
+                if(a instanceof Period && b instanceof Period) return ((Period)a).minus((Period)b);
+                if(b instanceof Period){ if(a instanceof LocalDateTime) return ((LocalDateTime)a).minus((Period)b); if(a instanceof ZonedDateTime) return ((ZonedDateTime)a).minus((Period)b); LocalDate d=toDateOrNull(a); return d==null?null:d.minus((Period)b); }
+                Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);
+                if(da!=null && db!=null) return da-db;
+                return null;
+              }
+              private boolean isIntegralObject(Object v){
+                if(v instanceof Byte || v instanceof Short || v instanceof Integer || v instanceof Long) return true;
+                if(v instanceof String) return ((String)v).matches("-?\\\\d+");
+                return false;
+              }
+              private Object mul(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); if(da!=null && db!=null) return da*db; return null; }
+              private Object div(Object a, Object b){ Double da=toDoubleOrNull(a), db=toDoubleOrNull(b); if(da==null || db==null) return null; if(db==0d) throw new ArithmeticException("Division by zero"); return da/db; }
+              private Object mod(Object a, Object b){
+                if(isIntegralObject(a) && isIntegralObject(b)){
+                  Long la = toLongOrNull(a);
+                  Long lb = toLongOrNull(b);
+                  if(la!=null && lb!=null){ if(lb==0L) throw new ArithmeticException("Modulo by zero"); return la % lb; }
+                }
+                Double da=toDoubleOrNull(a), db=toDoubleOrNull(b);
+                if(da!=null && db!=null){ if(db==0d) throw new ArithmeticException("Modulo by zero"); return da%db; }
+                return null;
+              }
+              private String sqlLikeToRegex(String pattern){
+                if(pattern==null) return null;
+                StringBuilder out = new StringBuilder();
+                out.append("^");
+                for(int i=0;i<pattern.length();i++){
+                  char c = pattern.charAt(i);
+                  if(c=='%'){
+                    out.append(".*");
+                  } else if(c=='_'){
+                    out.append(".");
+                  } else {
+                    if("\\\\.[]{}()+-^$?|*".indexOf(c) >= 0){
+                      out.append("\\\\\\\\");
+                    }
+                    out.append(c);
+                  }
+                }
+                out.append("$");
+                return out.toString();
+              }
+              private boolean likeSql(Object value, String pattern){
+                String s = toStringSafe(value);
+                if(s==null || pattern==null) return false;
+                try{
+                  return Pattern.compile(sqlLikeToRegex(pattern), Pattern.DOTALL).matcher(s).matches();
+                } catch(PatternSyntaxException e){ throw conversionError("LIKE PATTERN",pattern,e); }
+              }
+              private boolean notLikeSql(Object value, String pattern){
+                String s = toStringSafe(value);
+                if(s==null || pattern==null) return false;
+                try{
+                  return !Pattern.compile(sqlLikeToRegex(pattern), Pattern.DOTALL).matcher(s).matches();
+                } catch(PatternSyntaxException e){ throw conversionError("LIKE PATTERN",pattern,e); }
+              }
+              private boolean inSql(Object value, Object... options){
+                if(value==null || options==null) return false;
+                for(Object option : options){
+                  if(option!=null && sqlEquals(value, option)) return true;
+                }
+                return false;
+              }
+              private boolean notInSql(Object value, Object... options){
+                if(value==null || options==null) return false;
+                boolean hasNullOption = false;
+                for(Object option : options){
+                  if(option==null){
+                    hasNullOption = true;
+                    continue;
+                  }
+                  if(sqlEquals(value, option)) return false;
+                }
+                if(hasNullOption) return false;
+                return true;
+              }
+            """;
+
+    /** Between and text helpers: source included verbatim in every generated rule. */
+    private static final String BETWEEN_AND_TEXT_HELPERS = """
+              private boolean betweenDateSql(Object value, Object from, Object to){
+                LocalDate v=toDateOrNull(value), f=toDateOrNull(from), t=toDateOrNull(to);
+                return v!=null && f!=null && t!=null && !v.isBefore(f) && !v.isAfter(t);
+              }
+              private boolean betweenNumericSql(Object value, Object from, Object to){
+                Double v=toDoubleOrNull(value), f=toDoubleOrNull(from), t=toDoubleOrNull(to);
+                return v!=null && f!=null && t!=null && v>=f && v<=t;
+              }
+              private boolean notBetweenDateSql(Object value, Object from, Object to){
+                return value!=null && from!=null && to!=null && !betweenDateSql(value,from,to);
+              }
+              private boolean notBetweenNumericSql(Object value, Object from, Object to){
+                return value!=null && from!=null && to!=null && !betweenNumericSql(value,from,to);
+              }
+              private boolean betweenSql(Object value, Object from, Object to){
+                if(value==null || from==null || to==null) return false;
+                if(value instanceof Period || from instanceof Period || to instanceof Period){
+                  if(!(value instanceof Period) || !(from instanceof Period) || !(to instanceof Period)) return false;
+                  long v=intervalDays((Period)value); return v>=intervalDays((Period)from) && v<=intervalDays((Period)to);
+                }
+                if(isTimestampObject(value) || isTimestampObject(from) || isTimestampObject(to)){
+                  return timestampCompare(value,">=",from) && timestampCompare(value,"<=",to);
+                }
+                if(value instanceof Number || from instanceof Number || to instanceof Number){
+                  Double a=toDoubleOrNull(value), b=toDoubleOrNull(from), c=toDoubleOrNull(to);
+                  return a!=null && b!=null && c!=null && a>=b && a<=c;
+                }
+                if(value instanceof LocalDate || from instanceof LocalDate || to instanceof LocalDate){
+                  LocalDate a=toDateOrNull(value), b=toDateOrNull(from), c=toDateOrNull(to);
+                  return a!=null && b!=null && c!=null && !a.isBefore(b) && !a.isAfter(c);
+                }
+                Double v = tryDoubleOrNull(value);
+                Double f = tryDoubleOrNull(from);
+                Double t = tryDoubleOrNull(to);
+                if(v!=null && f!=null && t!=null){
+                  return v >= f && v <= t;
+                }
+                LocalDate dv = tryDateOrNull(value);
+                LocalDate df = tryDateOrNull(from);
+                LocalDate dt = tryDateOrNull(to);
+                if(dv!=null && df!=null && dt!=null){
+                  return !dv.isBefore(df) && !dv.isAfter(dt);
+                }
+                String sv = toStringSafe(value);
+                String sf = toStringSafe(from);
+                String st = toStringSafe(to);
+                if(sv==null || sf==null || st==null) return false;
+                return sv.compareTo(sf) >= 0 && sv.compareTo(st) <= 0;
+              }
+              private boolean notBetweenSql(Object value, Object from, Object to){
+                if(value==null || from==null || to==null) return false;
+                return !betweenSql(value, from, to);
+              }
+              private Long toLongOrNull(Object v){
+                if(isEmptySqlValue(v)) return null;
+                String s=v.toString().trim();
+                if(s.endsWith(".0")) s=s.substring(0,s.length()-2);
+                try { return Long.valueOf(s); }
+                catch(NumberFormatException ex){ throw conversionError("BIGINT",v,ex); }
+              }
+            """;
+
+    /**
+     * Build the self-contained Java source for Janino from readable, independent blocks.
+     * The runtime helpers are inlined so compiled rules have no extra runtime dependency.
+     * The order and content of generated source are unchanged from v14.
+     */
+    public String generate(String className, Expr expr) {
+        GenerationContext context = new GenerationContext();
+        String condition = genBool(expr, context);
+
+        return RULE_HEADER.formatted(className)
+                + VALUE_AND_CONVERSION_HELPERS
+                + STRING_AND_REGEX_HELPERS
+                + DATE_HELPERS
+                + DATE_EXPRESSION_HELPERS
+                + SQL_FUNCTION_HELPERS
+                + COMPARISON_HELPERS
+                + BETWEEN_AND_TEXT_HELPERS
+                + renderReferencedFields(context)
+                + renderApply(context.statements.toString(), condition);
+    }
+
+    private String renderReferencedFields(Set<String> referencedFields) {
+        String fieldsDeclaration;
+        if (referencedFields.isEmpty()) {
+            fieldsDeclaration = "  private static final Set<String> REFERENCED_FIELDS = Set.of();\n";
+        } else {
+            String fields = referencedFields.stream()
+                    .map(field -> "      \"" + escapeJava(field) + "\"")
+                    .collect(java.util.stream.Collectors.joining(",\n"));
+            fieldsDeclaration = "  private static final Set<String> REFERENCED_FIELDS = Set.of(\n"
+                    + fields + "\n  );\n";
         }
-
-        sb.append("  @Override\n");
-        sb.append("  public Set<String> referencedFields() {\n");
-        sb.append("    return REFERENCED_FIELDS;\n");
-        sb.append("  }\n");
+        return fieldsDeclaration + REFERENCED_FIELDS_METHOD;
     }
 
-    /** Date-only helpers emitted into every Rule, without extra runtime classes. */
-    private void appendDateExpressionHelpers(StringBuilder sb) {
-        sb.append("""
-                  private Period ageSql(Object endValue, Object startValue){
-                    LocalDate end = toDateOrNull(endValue);
-                    LocalDate start = toDateOrNull(startValue);
-                    if(end==null || start==null) return null;
-                    int sign = end.isBefore(start) ? -1 : 1;
-                    LocalDate earlier = sign < 0 ? end : start;
-                    LocalDate later = sign < 0 ? start : end;
-                    int years = later.getYear() - earlier.getYear();
-                    int months = later.getMonthValue() - earlier.getMonthValue();
-                    int days = later.getDayOfMonth() - earlier.getDayOfMonth();
-                    // PostgreSQL AGE borrows days from the earlier date's month.
-                    if(days < 0){ days += earlier.lengthOfMonth(); months--; }
-                    if(months < 0){ months += 12; years--; }
-                    return Period.of(sign * years, sign * months, sign * days);
-                  }
-                  private Number extractSql(String unit, Object value){
-                    if(value==null) return null;
-                    if(value instanceof Period){
-                      Period p = (Period)value;
-                      long months = p.toTotalMonths();
-                      if("year".equals(unit)) return Long.valueOf(months / 12);
-                      if("month".equals(unit)) return Long.valueOf(months % 12);
-                      if("day".equals(unit)) return Long.valueOf(p.getDays());
-                      throw new IllegalArgumentException("Unsupported EXTRACT unit for interval: " + unit);
-                    }
-                    if(isTimestampObject(value)){
-                      LocalDateTime t = toTimestampOrNull(value);
-                      if("hour".equals(unit)) return Long.valueOf(t.getHour());
-                      if("minute".equals(unit)) return Long.valueOf(t.getMinute());
-                      if("second".equals(unit)) return Double.valueOf(t.getSecond()+t.getNano()/1000000000d);
-                      if("milliseconds".equals(unit)) return Double.valueOf(t.getSecond()*1000d+t.getNano()/1000000d);
-                      if("microseconds".equals(unit)) return Double.valueOf(t.getSecond()*1000000d+t.getNano()/1000d);
-                      if("epoch".equals(unit)) {
-                        if(value instanceof LocalDateTime) return Double.valueOf(t.toEpochSecond(ZoneOffset.UTC)+t.getNano()/1000000000d);
-                        Instant instant=timestampInstant(value);
-                        return Double.valueOf(instant.getEpochSecond()+instant.getNano()/1000000000d);
-                      }
-                    }
-                    LocalDate d = toDateOrNull(value);
-                    if(d==null) return null;
-                    if("epoch".equals(unit)) return Long.valueOf(d.toEpochDay()*86400L);
-                    if("year".equals(unit)) return Long.valueOf(d.getYear());
-                    if("month".equals(unit)) return Long.valueOf(d.getMonthValue());
-                    if("day".equals(unit)) return Long.valueOf(d.getDayOfMonth());
-                    if("quarter".equals(unit)) return Long.valueOf((d.getMonthValue() - 1) / 3 + 1);
-                    if("dow".equals(unit)) return Long.valueOf(d.getDayOfWeek().getValue() % 7);
-                    if("isodow".equals(unit)) return Long.valueOf(d.getDayOfWeek().getValue());
-                    if("doy".equals(unit)) return Long.valueOf(d.getDayOfYear());
-                    if("week".equals(unit)) return Long.valueOf(d.get(java.time.temporal.IsoFields.WEEK_OF_WEEK_BASED_YEAR));
-                    if("isoyear".equals(unit)) return Long.valueOf(d.get(java.time.temporal.IsoFields.WEEK_BASED_YEAR));
-                    throw new IllegalArgumentException("Unsupported EXTRACT unit for date: " + unit);
-                  }
-                  private boolean compareIntervalSql(Object left, String op, Object right){
-                    if(left==null || right==null) return false;
-                    Period a = (Period)left;
-                    Period b = (Period)right;
-                    // PostgreSQL interval comparisons treat a month as 30 days.
-                    int cmp = Long.compare(intervalDays(a), intervalDays(b));
-                    if("=".equals(op)) return cmp==0;
-                    if("!=".equals(op) || "<>".equals(op)) return cmp!=0;
-                    if(">".equals(op)) return cmp>0;
-                    if("<".equals(op)) return cmp<0;
-                    if(">=".equals(op)) return cmp>=0;
-                    if("<=".equals(op)) return cmp<=0;
-                    throw new IllegalArgumentException("Unsupported interval comparison: " + op);
-                  }
-                """);
+    private String renderApply(String statements, String condition) {
+        return RULE_APPLY_TEMPLATE.formatted(statements, condition);
     }
 
-    private void appendSqlFunctionHelpers(StringBuilder sb) {
-        sb.append("""
-                  private boolean decodeMatch(Object value, Object search, int mode){
-                    if(value==null || search==null) return value==search;
-                    if(mode==1){
-                      try { return new java.math.BigDecimal(value.toString().trim()).compareTo(
-                          new java.math.BigDecimal(search.toString().trim()))==0; }
-                      catch(NumberFormatException ex){ return false; }
-                    }
-                    if(mode==2) return dateEq(value,search);
-                    if(mode==3) return timestampCompare(value,"=",search);
-                    if(mode==4) return sqlEquals(value,search);
-                    return java.util.Objects.equals(toStringSafe(value),toStringSafe(search));
-                  }
-                """);
-        sb.append("  private Period negateInterval(Object value){\n");
-        sb.append("    return value==null ? null : ((Period)value).negated();\n");
-        sb.append("  }\n");
-        sb.append("  private long intervalDays(Period value){\n");
-        sb.append("    return value.toTotalMonths() * 30L + value.getDays();\n");
-        sb.append("  }\n");
-        sb.append("  private LocalDateTime toTimestampOrNull(Object value){\n");
-        sb.append("    if(value==null) return null;\n");
-        sb.append("    if(value instanceof LocalDateTime) return (LocalDateTime)value;\n");
-        sb.append("    if(value instanceof LocalDate) return ((LocalDate)value).atStartOfDay();\n");
-        sb.append("    if(value instanceof Instant) return LocalDateTime.ofInstant((Instant)value, ZoneId.systemDefault());\n");
-        sb.append("    if(value instanceof OffsetDateTime) return LocalDateTime.ofInstant(((OffsetDateTime)value).toInstant(),ZoneId.systemDefault());\n");
-        sb.append("    if(value instanceof ZonedDateTime) return LocalDateTime.ofInstant(((ZonedDateTime)value).toInstant(),ZoneId.systemDefault());\n");
-        sb.append("    String s=value.toString().trim().replace(' ', 'T');\n");
-        sb.append("    try { return LocalDateTime.parse(s); } catch(DateTimeException ex) {}\n");
-        sb.append("    try { return LocalDateTime.ofInstant(OffsetDateTime.parse(s).toInstant(),ZoneId.systemDefault()); } catch(DateTimeException ex) {}\n");
-        sb.append("    try { return LocalDate.parse(s).atStartOfDay(); } catch(DateTimeException ex) { return null; }\n");
-        sb.append("  }\n");
-        sb.append("  private ZonedDateTime timestampSql(Object value, String pattern){\n");
-        sb.append("    if(value==null) return null;\n");
-        sb.append("    if(pattern==null){\n");
-        sb.append("      Double seconds=toDoubleOrNull(value);\n");
-        sb.append("      if(seconds==null){\n");
-        sb.append("        if(isTimestampObject(value)){ Instant instant=timestampInstant(value); return instant==null?null:instant.atZone(ZoneId.systemDefault()); }\n");
-        sb.append("        try { return OffsetDateTime.parse(value.toString().trim().replace(' ', 'T')).toInstant().atZone(ZoneId.systemDefault()); } catch(DateTimeException ex) {}\n");
-        sb.append("        LocalDateTime t=toTimestampOrNull(value); return t==null?null:t.atZone(ZoneId.systemDefault());\n");
-        sb.append("      }\n");
-        sb.append("      if(!Double.isFinite(seconds.doubleValue())) return null;\n");
-        sb.append("      long whole=(long)Math.floor(seconds.doubleValue());\n");
-        sb.append("      long nanos=Math.round((seconds.doubleValue()-whole)*1000000000d);\n");
-        sb.append("      try { return Instant.ofEpochSecond(whole,nanos).atZone(ZoneId.systemDefault()); }\n");
-        sb.append("      catch(DateTimeException ex){ return null; }\n");
-        sb.append("    }\n");
-        sb.append("    try {\n");
-        sb.append("      DateTimeFormatterBuilder builder=new DateTimeFormatterBuilder().parseCaseInsensitive().appendPattern(pattern)\n");
-        sb.append("        .parseDefaulting(java.time.temporal.ChronoField.YEAR,1970)\n");
-        sb.append("        .parseDefaulting(java.time.temporal.ChronoField.MONTH_OF_YEAR,1)\n");
-        sb.append("        .parseDefaulting(java.time.temporal.ChronoField.DAY_OF_MONTH,1)\n");
-        sb.append("        .parseDefaulting(java.time.temporal.ChronoField.MINUTE_OF_HOUR,0)\n");
-        sb.append("        .parseDefaulting(java.time.temporal.ChronoField.SECOND_OF_MINUTE,0);\n");
-        sb.append("      if(pattern.indexOf('h')<0) builder.parseDefaulting(java.time.temporal.ChronoField.HOUR_OF_DAY,0);\n");
-        sb.append("      DateTimeFormatter formatter=builder.toFormatter(Locale.ENGLISH).withResolverStyle(ResolverStyle.STRICT);\n");
-        sb.append("      java.time.temporal.TemporalAccessor parsed=formatter.parse(value.toString().trim());\n");
-        sb.append("      if(parsed.isSupported(java.time.temporal.ChronoField.OFFSET_SECONDS)){\n");
-        sb.append("        return OffsetDateTime.from(parsed).toInstant().atZone(ZoneId.systemDefault());\n");
-        sb.append("      }\n");
-        sb.append("      return LocalDateTime.from(parsed).atZone(ZoneId.systemDefault());\n");
-        sb.append("    } catch(DateTimeException ex){ return null; }\n");
-        sb.append("  }\n");
-        sb.append("  private boolean timestampCompare(Object a, String op, Object b){\n");
-        sb.append("    LocalDateTime left=toTimestampOrNull(a), right=toTimestampOrNull(b);\n");
-        sb.append("    if(left==null || right==null) return false;\n");
-        sb.append("    int cmp;\n");
-        sb.append("    if(a instanceof ZonedDateTime || a instanceof OffsetDateTime || a instanceof Instant\n");
-        sb.append("        || b instanceof ZonedDateTime || b instanceof OffsetDateTime || b instanceof Instant){\n");
-        sb.append("      cmp=timestampInstant(a).compareTo(timestampInstant(b));\n");
-        sb.append("    } else cmp=left.compareTo(right);\n");
-        sb.append("    if(\"=\".equals(op)) return cmp==0;\n");
-        sb.append("    if(\"!=\".equals(op)||\"<>\".equals(op)) return cmp!=0;\n");
-        sb.append("    if(\">\".equals(op)) return cmp>0;\n");
-        sb.append("    if(\"<\".equals(op)) return cmp<0;\n");
-        sb.append("    if(\">=\".equals(op)) return cmp>=0;\n");
-        sb.append("    if(\"<=\".equals(op)) return cmp<=0;\n");
-        sb.append("    throw new IllegalArgumentException(\"Unsupported timestamp comparison: \"+op);\n");
-        sb.append("  }\n");
-        sb.append("  private boolean isTimestampObject(Object value){\n");
-        sb.append("    return value instanceof LocalDateTime || value instanceof ZonedDateTime || value instanceof OffsetDateTime || value instanceof Instant;\n");
-        sb.append("  }\n");
-        sb.append("  private Instant timestampInstant(Object value){\n");
-        sb.append("    if(value instanceof Instant) return (Instant)value;\n");
-        sb.append("    if(value instanceof ZonedDateTime) return ((ZonedDateTime)value).toInstant();\n");
-        sb.append("    if(value instanceof OffsetDateTime) return ((OffsetDateTime)value).toInstant();\n");
-        sb.append("    LocalDateTime t=toTimestampOrNull(value);\n");
-        sb.append("    return t==null?null:t.atZone(ZoneId.systemDefault()).toInstant();\n");
-        sb.append("  }\n");
-        sb.append("  private boolean sqlEquals(Object left, Object right){\n");
-        sb.append("    if(left instanceof Period || right instanceof Period){\n");
-        sb.append("      return left instanceof Period && right instanceof Period\n");
-        sb.append("        && intervalDays((Period)left)==intervalDays((Period)right);\n");
-        sb.append("    }\n");
-        sb.append("    if(isTimestampObject(left) || isTimestampObject(right)){\n");
-        sb.append("      return timestampCompare(left,\"=\",right);\n");
-        sb.append("    }\n");
-        sb.append("    if(left instanceof LocalDate || right instanceof LocalDate){\n");
-        sb.append("      return dateEq(left,right);\n");
-        sb.append("    }\n");
-        sb.append("    return java.util.Objects.equals(left,right);\n");
-        sb.append("  }\n");
-        sb.append("  private String utf8Substring(Object src, Object startObj, Object lenObj){\n");
-        sb.append("    String s=toStringSafe(src);\n");
-        sb.append("    Integer start=toIntOrNull(startObj), len=toIntOrNull(lenObj);\n");
-        sb.append("    if(s==null || start==null || len==null) return null;\n");
-        sb.append("    if(len.intValue()<=0) return \"\";\n");
-        sb.append("    int count=s.codePointCount(0,s.length());\n");
-        sb.append("    long from=start.intValue()>0 ? (long)start.intValue()-1 : start.intValue()<0 ? (long)count+start.intValue() : 0;\n");
-        sb.append("    if(from<0 || from>=count) return \"\";\n");
-        sb.append("    int to=(int)Math.min(from+len.intValue(),(long)count);\n");
-        sb.append("    return s.substring(s.offsetByCodePoints(0,(int)from),s.offsetByCodePoints(0,to));\n");
-        sb.append("  }\n");
-        sb.append("  private String btrimSql(Object value, Object characters){\n");
-        sb.append("    String s=toStringSafe(value), chars=toStringSafe(characters);\n");
-        sb.append("    if(s==null || chars==null) return null;\n");
-        sb.append("    int from=0, to=s.length();\n");
-        sb.append("    while(from<to){\n");
-        sb.append("      int cp=s.codePointAt(from);\n");
-        sb.append("      if(chars.indexOf(cp)<0) break;\n");
-        sb.append("      from+=Character.charCount(cp);\n");
-        sb.append("    }\n");
-        sb.append("    while(to>from){\n");
-        sb.append("      int cp=s.codePointBefore(to);\n");
-        sb.append("      if(chars.indexOf(cp)<0) break;\n");
-        sb.append("      to-=Character.charCount(cp);\n");
-        sb.append("    }\n");
-        sb.append("    return s.substring(from,to);\n");
-        sb.append("  }\n");
-        sb.append("  private Double absSql(Object value){\n");
-        sb.append("    Double n=toDoubleOrNull(value);\n");
-        sb.append("    return n==null ? null : Double.valueOf(Math.abs(n.doubleValue()));\n");
-        sb.append("  }\n");
-        sb.append("  private String postgresRegex(String pattern){\n");
-        sb.append("    String[] classes={\"alnum\",\"alpha\",\"ascii\",\"blank\",\"cntrl\",\"digit\",\"graph\",\"lower\",\"print\",\"punct\",\"space\",\"upper\",\"xdigit\"};\n");
-        sb.append("    String[] names={\"Alnum\",\"Alpha\",\"ASCII\",\"Blank\",\"Cntrl\",\"Digit\",\"Graph\",\"Lower\",\"Print\",\"Punct\",\"Space\",\"Upper\",\"XDigit\"};\n");
-        sb.append("    String out=pattern;\n");
-        sb.append("    for(int i=0;i<classes.length;i++) out=out.replace(\"[:\"+classes[i]+\":]\",\"\\\\p{\"+names[i]+\"}\");\n");
-        sb.append("    out=out.replace(\"\\\\m\",\"(?<!\\\\w)(?=\\\\w)\").replace(\"\\\\M\",\"(?<=\\\\w)(?!\\\\w)\");\n");
-        sb.append("    return out.replace(\"\\\\y\",\"\\\\b\").replace(\"\\\\Y\",\"\\\\B\");\n");
-        sb.append("  }\n");
-        sb.append("  private String regexReplacement(java.util.regex.Matcher match, String replacement){\n");
-        sb.append("    StringBuilder out=new StringBuilder();\n");
-        sb.append("    for(int i=0;i<replacement.length();i++){\n");
-        sb.append("      char c=replacement.charAt(i);\n");
-        sb.append("      if(c=='\\\\' && i+1<replacement.length()){\n");
-        sb.append("        char next=replacement.charAt(++i);\n");
-        sb.append("        if(next>='1' && next<='9'){\n");
-        sb.append("          int group=next-'0';\n");
-        sb.append("          String value=group<=match.groupCount() ? match.group(group) : null;\n");
-        sb.append("          if(value!=null) out.append(value);\n");
-        sb.append("        } else if(next=='&') out.append(match.group());\n");
-        sb.append("        else if(next=='\\\\') out.append('\\\\');\n");
-        sb.append("        else out.append('\\\\').append(next);\n");
-        sb.append("      } else out.append(c);\n");
-        sb.append("    }\n");
-        sb.append("    return out.toString();\n");
-        sb.append("  }\n");
-        sb.append("  private String regexpReplaceSql(Object value, Object patternValue, Object replacementValue, Object flagsValue){\n");
-        sb.append("    String s=toStringSafe(value), regex=toStringSafe(patternValue), replacement=toStringSafe(replacementValue), flags=toStringSafe(flagsValue);\n");
-        sb.append("    if(s==null || regex==null || replacement==null || flags==null) return null;\n");
-        sb.append("    int options=Pattern.UNICODE_CHARACTER_CLASS|Pattern.DOTALL;\n");
-        sb.append("    boolean global=false, quoted=false;\n");
-        sb.append("    for(int i=0;i<flags.length();i++){\n");
-        sb.append("      char flag=flags.charAt(i);\n");
-        sb.append("      if(flag=='g') global=true;\n");
-        sb.append("      else if(flag=='i') options|=Pattern.CASE_INSENSITIVE|Pattern.UNICODE_CASE;\n");
-        sb.append("      else if(flag=='c') options&=~Pattern.CASE_INSENSITIVE;\n");
-        sb.append("      else if(flag=='s') { options|=Pattern.DOTALL; options&=~Pattern.MULTILINE; }\n");
-        sb.append("      else if(flag=='n'||flag=='m') { options&=~Pattern.DOTALL; options|=Pattern.MULTILINE; }\n");
-        sb.append("      else if(flag=='p') { options&=~Pattern.DOTALL; options&=~Pattern.MULTILINE; }\n");
-        sb.append("      else if(flag=='w') options|=Pattern.DOTALL|Pattern.MULTILINE;\n");
-        sb.append("      else if(flag=='x') options|=Pattern.COMMENTS;\n");
-        sb.append("      else if(flag=='t') options&=~Pattern.COMMENTS;\n");
-        sb.append("      else if(flag=='q') quoted=true;\n");
-        sb.append("      else throw new IllegalArgumentException(\"Unsupported REGEXP_REPLACE flag: \"+flag);\n");
-        sb.append("    }\n");
-        sb.append("    if(quoted) options&=~Pattern.COMMENTS;\n");
-        sb.append("    java.util.regex.Matcher matcher=Pattern.compile(quoted ? Pattern.quote(regex) : postgresRegex(regex),options).matcher(s);\n");
-        sb.append("    StringBuilder out=new StringBuilder();\n");
-        sb.append("    int end=0;\n");
-        sb.append("    while(matcher.find()){\n");
-        sb.append("      out.append(s.substring(end,matcher.start())).append(regexReplacement(matcher,replacement));\n");
-        sb.append("      end=matcher.end();\n");
-        sb.append("      if(!global) break;\n");
-        sb.append("    }\n");
-        sb.append("    return out.append(s.substring(end)).toString();\n");
-        sb.append("  }\n");
-    }
+    private static final String REFERENCED_FIELDS_METHOD = """
+              @Override
+              public Set<String> referencedFields() {
+                return REFERENCED_FIELDS;
+              }
+            """;
+
+    private static final String RULE_APPLY_TEMPLATE = """
+              public boolean apply(java.util.Map<String,String> data){
+                if(data==null) return false;
+            %s    return %s == TRUE;
+              }
+            }
+            """;
 
     private String functionName(FuncExpr f) {
         String name = f.funcName.toLowerCase(Locale.ROOT);
@@ -1322,7 +1344,11 @@ public class JavaRuleGenerator {
         }
 
         if (e instanceof BetweenExpr be) {
-            return "betweenSql("
+            String fn = (isDateLikeExpr(be.value) || isDateLikeExpr(be.from) || isDateLikeExpr(be.to))
+                    ? "betweenDateSql"
+                    : (isNumericExpr(be.value) || isNumericExpr(be.from) || isNumericExpr(be.to))
+                    ? "betweenNumericSql" : "betweenSql";
+            return fn + "("
                     + genExpr(be.value, requiredFields) + ","
                     + genExpr(be.from, requiredFields) + ","
                     + genExpr(be.to, requiredFields)
@@ -1330,7 +1356,11 @@ public class JavaRuleGenerator {
         }
 
         if (e instanceof NotBetweenExpr nbe) {
-            return "notBetweenSql("
+            String fn = (isDateLikeExpr(nbe.value) || isDateLikeExpr(nbe.from) || isDateLikeExpr(nbe.to))
+                    ? "notBetweenDateSql"
+                    : (isNumericExpr(nbe.value) || isNumericExpr(nbe.from) || isNumericExpr(nbe.to))
+                    ? "notBetweenNumericSql" : "notBetweenSql";
+            return fn + "("
                     + genExpr(nbe.value, requiredFields) + ","
                     + genExpr(nbe.from, requiredFields) + ","
                     + genExpr(nbe.to, requiredFields)
@@ -1538,6 +1568,11 @@ public class JavaRuleGenerator {
                     || type.equals("long")) {
 
                 return "toLongOrNull(" + inner + ")";
+            }
+
+            if (type.equals("double") || type.equals("float")
+                    || type.equals("decimal") || type.equals("numeric")) {
+                return "toDoubleOrNull(" + inner + ")";
             }
 
             if (type.equals("string")
