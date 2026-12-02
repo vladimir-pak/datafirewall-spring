@@ -1,5 +1,7 @@
 package com.gpb.datafirewall.service;
 
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -12,13 +14,11 @@ import com.gpb.datafirewall.service.impl.DqChecksCacheRefreshServiceImpl;
 import com.gpb.datafirewall.service.impl.PoliticsCacheRefreshServiceImpl;
 
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.*;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class CacheRefreshService {
 
@@ -26,11 +26,23 @@ public class CacheRefreshService {
     private final PoliticsCacheRefreshServiceImpl politicsCacheRefreshServiceImpl;
     private final SyncProperties syncProperties;
 
-    @Qualifier("cacheRefreshExecutor")
     private final Executor cacheRefreshExecutor;
+    private final Executor compilationCheckExecutor;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean scheduledEnabled = new AtomicBoolean(true);
+
+    public CacheRefreshService(DqChecksCacheRefreshServiceImpl dqChecksRefreshService,
+                               PoliticsCacheRefreshServiceImpl politicsCacheRefreshServiceImpl,
+                               SyncProperties syncProperties,
+                               @Qualifier("cacheRefreshExecutor") Executor cacheRefreshExecutor,
+                               @Qualifier("compilationCheckExecutor") Executor compilationCheckExecutor) {
+        this.dqChecksRefreshService = dqChecksRefreshService;
+        this.politicsCacheRefreshServiceImpl = politicsCacheRefreshServiceImpl;
+        this.syncProperties = syncProperties;
+        this.cacheRefreshExecutor = cacheRefreshExecutor;
+        this.compilationCheckExecutor = compilationCheckExecutor;
+    }
 
     @PostConstruct
     public void init() {
@@ -53,6 +65,40 @@ public class CacheRefreshService {
 
     public RefreshResult refreshCacheNow() {
         return runRefresh("manual");
+    }
+
+    public RefreshResult checkCompilation(String databaseSchema) {
+        long startedAt = System.nanoTime();
+        long timeoutMs = syncProperties.getTimeoutMs();
+        FutureTask<Map<Integer, String>> task = new FutureTask<>(() -> dqChecksRefreshService.compileAll(databaseSchema));
+        try {
+            compilationCheckExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            log.warn("Запуск проверки компиляции отклонён: schema={}", databaseSchema, e);
+            return RefreshResult.running();
+        }
+
+        try {
+            Map<Integer, String> errors = task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+            if (!errors.isEmpty()) {
+                return RefreshResult.partialSuccess(durationMs, "Проверка компиляции завершена с ошибками. Rule: "
+                        + new TreeSet<>(errors.keySet()));
+            }
+            return RefreshResult.success(durationMs);
+        } catch (TimeoutException e) {
+            task.cancel(true);
+            log.error("Превышен timeout проверки компиляции: schema={}, timeoutMs={}", databaseSchema, timeoutMs, e);
+            return RefreshResult.timeout(timeoutMs);
+        } catch (InterruptedException e) {
+            task.cancel(true);
+            Thread.currentThread().interrupt();
+            return RefreshResult.failed("Compilation check interrupted");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            log.error("Ошибка проверки компиляции: schema={}", databaseSchema, cause);
+            return RefreshResult.failed(cause.getMessage());
+        }
     }
 
     public void enableScheduledRefresh() {

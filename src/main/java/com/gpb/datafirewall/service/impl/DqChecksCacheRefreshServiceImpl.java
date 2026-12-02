@@ -48,6 +48,35 @@ public class DqChecksCacheRefreshServiceImpl {
     private Set<Integer> deletedRuleIds = new LinkedHashSet<>();
     private volatile Map<Integer, String> lastCompilationErrors = Map.of();
 
+    /** Проверяет компиляцию всех активных правил без обновления кешей. */
+    public Map<Integer, String> compileAll(String databaseSchema) {
+        List<DqChecks> rows = dqChecksRepository.findAll(databaseSchema);
+        Map<Integer, String> normalized = new LinkedHashMap<>();
+        for (DqChecks row : rows) {
+            normalized.put(row.getId(), SqlTextNormalizer.normalize(row.getSqlQuery()));
+        }
+        if (normalized.isEmpty()) {
+            return Map.of();
+        }
+
+        RuleCompilerPipeline ruleCompiler = new RuleCompilerPipeline(compilerThreads, false, generatedRulesOutputDir);
+        try {
+            Map<String, byte[]> compiled = ruleCompiler.process(normalized);
+            Map<Integer, String> compilationErrors = ruleCompiler.getCompilationErrors();
+            Map<Integer, String> failedReasons = new TreeMap<>();
+            for (Integer id : normalized.keySet()) {
+                if (!compiled.containsKey("Rule" + id)) {
+                    failedReasons.put(id, compilationErrors.getOrDefault(id, "Unknown compilation error"));
+                }
+            }
+            log.info("Проверка компиляции: schema={}, totalRules={}, failedRules={}",
+                    databaseSchema, normalized.size(), failedReasons);
+            return Collections.unmodifiableMap(failedReasons);
+        } finally {
+            ruleCompiler.shutdown();
+        }
+    }
+
     @Transactional
     public void refreshCaches() {
         this.lastCompilationErrors = Map.of();

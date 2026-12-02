@@ -82,6 +82,23 @@ public class IgniteCacheController {
         return ResponseEntity.ok(result);
     }
 
+    /** Проверяет компиляцию активных правил указанной схемы без обновления кеша. */
+    @SvoiApiLog(functionName = "Checking rule compilation")
+    @PostMapping("/cache/compile/check")
+    public ResponseEntity<RefreshResult> checkCompilation(@RequestParam("databaseSchema") String databaseSchema) {
+        RefreshResult result = cacheRefreshService.checkCompilation(databaseSchema);
+        if (result.alreadyRunning()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(result);
+        }
+        if (result.timeout()) {
+            return ResponseEntity.status(HttpStatus.REQUEST_TIMEOUT).body(result);
+        }
+        if (!result.success()) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(result);
+        }
+        return ResponseEntity.ok(result);
+    }
+
     /**
      * Метод для проверки расписания. true - включено, false - выключено.
      * @return boolean
